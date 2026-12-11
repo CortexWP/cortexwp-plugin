@@ -1246,8 +1246,9 @@ final class CortexWP_AI_Connector {
 
         $key = 'cortexwp_admin_ticket_' . hash('sha256', $token);
         $ticket = get_transient($key);
-        delete_transient($key);
-        if (!is_array($ticket)) {
+        // Delete first: only the request that actually removes the row proceeds.
+        // This prevents a race where two requests both read the transient before either deletes it.
+        if (!is_array($ticket) || !delete_transient($key)) {
             wp_die(esc_html__('This sign-in link has expired. Return to CortexWP and try again.', 'cortexwp-ai'), esc_html__('Sign-in unavailable', 'cortexwp-ai'), ['response' => 403]);
         }
         $user = get_user_by('id', (int) ($ticket['user_id'] ?? 0));
