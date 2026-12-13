@@ -2,7 +2,7 @@
 /**
  * Plugin Name: CortexWP - Manage WordPress with AI
  * Description: Securely connects your WordPress site with CortexWP.ai Dashboard.
- * Version: 2.6
+ * Version: 2.8
  * Author: CortexWP
  * Author URI: https://cortexwp.ai
  * Plugin URI: https://cortexwp.ai
@@ -1041,7 +1041,9 @@ final class CortexWP_AI_Connector {
             'ip' => self::truncate_text($ip, 128),
             'location' => self::client_location(),
             'userAgent' => self::safe_server_value('HTTP_USER_AGENT', 500),
-            'requestUri' => self::safe_server_value('REQUEST_URI', 500),
+            // Drop the query string: one-click sign-in URLs carry a ticket there,
+            // and these records are read back in the dashboard and by the assistant.
+            'requestUri' => self::truncate_text((string) strtok(self::safe_server_value('REQUEST_URI', 500), '?'), 500),
         ];
         $encrypted_payload = self::encrypt_security_payload($payload);
 
@@ -1224,7 +1226,7 @@ final class CortexWP_AI_Connector {
         return ['user_id' => (int) $user->ID, 'created' => $created];
     }
 
-    private static function create_cortexwp_admin_ticket(int $user_id): array {
+    private static function create_cortexwp_admin_ticket(int $user_id, string $source = ''): array {
         $user = get_user_by('id', $user_id);
         if (!$user instanceof WP_User || !self::is_cortexwp_admin($user) || !user_can($user, 'manage_options')) {
             return ['error' => 'The CortexWP administrator is unavailable.'];
@@ -1235,9 +1237,15 @@ final class CortexWP_AI_Connector {
         } catch (Throwable $error) {
             return ['error' => 'Secure sign-in is temporarily unavailable.'];
         }
-        set_transient('cortexwp_admin_ticket_' . hash('sha256', $token), ['user_id' => $user_id], MINUTE_IN_SECONDS);
+        // Only the AI assistant's browser gets the distinct, short-lived session;
+        // anything else is a normal dashboard one-click sign-in.
+        $source = $source === 'ai_browser' ? 'ai_browser' : 'dashboard';
+        set_transient('cortexwp_admin_ticket_' . hash('sha256', $token), ['user_id' => $user_id, 'source' => $source], MINUTE_IN_SECONDS);
 
-        return ['login_url' => add_query_arg('cortexwp_admin_ticket', $token, home_url('/'))];
+        return [
+            'login_url' => add_query_arg('cortexwp_admin_ticket', $token, home_url('/')),
+            'source' => $source,
+        ];
     }
 
     public static function maybe_handle_admin_login(): void {
@@ -1256,6 +1264,26 @@ final class CortexWP_AI_Connector {
             wp_die(esc_html__('This sign-in is no longer available. Return to CortexWP and try again.', 'cortexwp-ai'), esc_html__('Sign-in unavailable', 'cortexwp-ai'), ['response' => 403]);
         }
         nocache_headers();
+        $is_ai_browser = ($ticket['source'] ?? '') === 'ai_browser';
+        if ($is_ai_browser) {
+            // The assistant's inspection session is short-lived so it never
+            // lingers on the site the way a normal sign-in does.
+            $cap = static function () { return 15 * MINUTE_IN_SECONDS; };
+            add_filter('auth_cookie_expiration', $cap, 100);
+            wp_set_auth_cookie($user->ID, false, is_ssl());
+            remove_filter('auth_cookie_expiration', $cap, 100);
+            // Recorded distinctly in the Login Monitor so it is clear the
+            // CortexWP assistant signed in, not a person.
+            self::record_login_event(true, $user->user_login, $user, 'ai_browser');
+            delete_transient(self::login_rate_key());
+            // Return at once instead of redirecting into wp-admin: the assistant
+            // only needs the session cookie, and rendering the dashboard would
+            // fire admin_init work and slow every check.
+            status_header(200);
+            header('Content-Type: text/plain; charset=utf-8');
+            echo 'Signed in.';
+            exit;
+        }
         wp_set_auth_cookie($user->ID, false, is_ssl());
         self::log_successful_login($user->user_login, $user);
         wp_safe_redirect(admin_url());
@@ -3552,7 +3580,10 @@ JS;
                 return rest_ensure_response(self::ensure_cortexwp_admin((int) ($params['user_id'] ?? 0)));
             case 'cortexwp_admin_access':
                 $access = self::ensure_cortexwp_admin((int) ($params['user_id'] ?? 0));
-                $ticket = self::create_cortexwp_admin_ticket((int) ($access['user_id'] ?? 0));
+                $ticket = self::create_cortexwp_admin_ticket(
+                    (int) ($access['user_id'] ?? 0),
+                    isset($params['source']) ? (string) $params['source'] : ''
+                );
                 return rest_ensure_response(array_merge($access, $ticket));
             case 'autopilot_update_policy':
                 $enabled = !empty($params['enabled']);
