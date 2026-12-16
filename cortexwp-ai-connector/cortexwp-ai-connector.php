@@ -2,7 +2,7 @@
 /**
  * Plugin Name: CortexWP - Manage WordPress with AI
  * Description: Securely connects your WordPress site with CortexWP.ai Dashboard.
- * Version: 2.8
+ * Version: 2.9
  * Author: CortexWP
  * Author URI: https://cortexwp.ai
  * Plugin URI: https://cortexwp.ai
@@ -5421,6 +5421,10 @@ JS;
         if (!self::exec_available()) {
             return true;
         }
+
+        if ( ! function_exists( 'wp_tempnam' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/file.php';
+		}
 
         $tmp = wp_tempnam('cortexwp-snippet.php');
         if (!$tmp) {
